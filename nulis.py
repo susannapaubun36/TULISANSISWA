@@ -1,20 +1,23 @@
-
-import streamlit as st
-import sqlite3
 import os
+import sqlite3
 import hashlib
 import secrets
 import base64
 from pathlib import Path
 from datetime import datetime
-from PIL import Image
+from urllib.parse import quote_plus
+
+import streamlit as st
+import certifi
+from PIL import Image, UnidentifiedImageError
 from pymongo import MongoClient
 from pymongo.errors import PyMongoError
 from bson import ObjectId
 
-# =====================================================
-# KONFIGURASI
-# =====================================================
+
+# =========================================================
+# 1. KONFIGURASI APLIKASI
+# =========================================================
 st.set_page_config(
     page_title="Portal Karya Siswa",
     page_icon="🎓",
@@ -26,47 +29,90 @@ DATA_DIR = BASE_DIR / "data_karya_siswa"
 UPLOAD_DIR = DATA_DIR / "gambar"
 DB_PATH = DATA_DIR / "sekolah.db"
 
-UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 DATA_DIR.mkdir(parents=True, exist_ok=True)
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
-# Akun demo. Ganti sebelum aplikasi dipublikasikan.
 GURU_EMAIL = os.getenv("GURU_EMAIL", "guru@sekolah.sch.id").strip().lower()
 GURU_PASSWORD = os.getenv("GURU_PASSWORD", "1234")
 
+BATAS_GAMBAR = 10 * 1024 * 1024  # 10 MB
 
-# =====================================================
-# KONEKSI MONGODB UNTUK PENYIMPANAN GAMBAR
-# Buat file .streamlit/secrets.toml sebelum menjalankan aplikasi.
-# =====================================================
+
+# =========================================================
+# 2. KONEKSI MONGODB ATLAS
+# File konfigurasi: .streamlit/secrets.toml
+# =========================================================
 @st.cache_resource
 def koneksi_mongodb():
-    """Membuka koneksi MongoDB Atlas menggunakan .streamlit/secrets.toml."""
-    uri = st.secrets["mongodb"]["uri"]
-    nama_database = st.secrets["mongodb"].get("database", "portal_siswa")
-    client = MongoClient(uri, serverSelectionTimeoutMS=10000)
+    """
+    Membuat koneksi ke MongoDB Atlas.
+    Menggunakan sertifikat CA dari certifi untuk validasi TLS.
+    """
+    if "mongodb" not in st.secrets:
+        raise RuntimeError(
+            "Bagian [mongodb] tidak ditemukan. Periksa "
+            ".streamlit/secrets.toml."
+        )
+
+    konfigurasi = st.secrets["mongodb"]
+    uri = konfigurasi.get("uri", "").strip()
+    nama_database = konfigurasi.get("database", "portal_siswa").strip()
+
+    if not uri:
+        raise RuntimeError("URI MongoDB belum diisi di secrets.toml.")
+
+    client = MongoClient(
+        uri,
+        tls=True,
+        tlsCAFile=certifi.where(),
+        serverSelectionTimeoutMS=30000,
+        connectTimeoutMS=30000,
+        socketTimeoutMS=30000,
+        retryWrites=True,
+        appName="PortalKaryaSiswa",
+    )
+
+    # Memaksa tes koneksi agar kesalahan muncul saat koneksi diuji.
     client.admin.command("ping")
     return client[nama_database]
+
 
 def koleksi_gambar():
     return koneksi_mongodb()["gambar_karya"]
 
+
 def ambil_gambar_mongodb(mongo_id):
-    """Mengambil gambar Base64 dari MongoDB dan mengubahnya menjadi bytes."""
+    """Mengambil gambar Base64 dari MongoDB dan mengembalikan bytes."""
     if not mongo_id:
         return None
-    dokumen = koleksi_gambar().find_one({"_id": ObjectId(mongo_id)})
-    if not dokumen:
+
+    try:
+        object_id = ObjectId(str(mongo_id))
+    except Exception:
         return None
+
+    dokumen = koleksi_gambar().find_one(
+        {"_id": object_id},
+        {"gambar_base64": 1}
+    )
+
+    if not dokumen or not dokumen.get("gambar_base64"):
+        return None
+
     return base64.b64decode(dokumen["gambar_base64"])
 
-# =====================================================
-# DATABASE
-# =====================================================
-def koneksi():
-    return sqlite3.connect(DB_PATH)
+
+# =========================================================
+# 3. DATABASE SQLITE UNTUK DATA SISWA, RUBRIK, DAN NILAI
+# =========================================================
+def koneksi_sqlite():
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn
+
 
 def siapkan_database():
-    with koneksi() as conn:
+    with koneksi_sqlite() as conn:
         conn.execute("""
             CREATE TABLE IF NOT EXISTS siswa (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -75,6 +121,7 @@ def siapkan_database():
                 kelas TEXT NOT NULL
             )
         """)
+
         conn.execute("""
             CREATE TABLE IF NOT EXISTS rubrik (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -82,6 +129,7 @@ def siapkan_database():
                 judul TEXT NOT NULL
             )
         """)
+
         conn.execute("""
             CREATE TABLE IF NOT EXISTS karya (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -93,33 +141,41 @@ def siapkan_database():
                 umpan_balik TEXT,
                 dinilai_oleh TEXT,
                 waktu_penilaian TEXT,
+                mongo_id TEXT,
                 FOREIGN KEY(siswa_id) REFERENCES siswa(id),
                 FOREIGN KEY(rubrik_id) REFERENCES rubrik(id)
             )
         """)
-        # Migrasi otomatis untuk database lama agar menyimpan ID dokumen MongoDB.
-        kolom_karya = [
-            baris[1] for baris in conn.execute("PRAGMA table_info(karya)").fetchall()
+
+        # Menambahkan mongo_id pada database lama jika kolom belum ada.
+        kolom = [
+            baris[1]
+            for baris in conn.execute("PRAGMA table_info(karya)").fetchall()
         ]
-        if "mongo_id" not in kolom_karya:
+        if "mongo_id" not in kolom:
             conn.execute("ALTER TABLE karya ADD COLUMN mongo_id TEXT")
+
 
 siapkan_database()
 
+
 def baca_data(query, params=()):
-    with koneksi() as conn:
+    with koneksi_sqlite() as conn:
         return conn.execute(query, params).fetchall()
 
+
 def jalankan(query, params=()):
-    with koneksi() as conn:
+    with koneksi_sqlite() as conn:
         conn.execute(query, params)
+
 
 def sudah_login():
     return st.session_state.get("guru_login", False)
 
-# =====================================================
-# HEADER DAN SIDEBAR
-# =====================================================
+
+# =========================================================
+# 4. TAMPILAN HEADER DAN SIDEBAR
+# =========================================================
 st.markdown("""
 <style>
 .main-title {
@@ -168,9 +224,10 @@ if sudah_login():
 else:
     st.sidebar.info("Mode pengunjung")
 
-# =====================================================
-# BERANDA
-# =====================================================
+
+# =========================================================
+# 5. BERANDA
+# =========================================================
 if menu == "Beranda":
     siswa_count = baca_data("SELECT COUNT(*) FROM siswa")[0][0]
     rubrik_count = baca_data("SELECT COUNT(*) FROM rubrik")[0][0]
@@ -192,52 +249,56 @@ if menu == "Beranda":
     )
 
     st.subheader("🖼️ Karya Siswa Terbaru")
-    karya = baca_data("""
+    daftar_karya = baca_data("""
         SELECT k.id, s.nama, s.kelas, r.judul,
-               k.nama_file, k.waktu_upload, k.nilai, k.umpan_balik, k.mongo_id
+               k.nama_file, k.waktu_upload, k.nilai,
+               k.umpan_balik, k.mongo_id
         FROM karya k
         JOIN siswa s ON s.id = k.siswa_id
         JOIN rubrik r ON r.id = k.rubrik_id
         ORDER BY k.id DESC
     """)
 
-    if not karya:
+    if not daftar_karya:
         st.caption("Belum ada gambar karya yang diunggah.")
     else:
-        for item in karya:
+        for item in daftar_karya:
             _, nama, kelas, judul, nama_file, waktu, nilai, feedback, mongo_id = item
-            path = UPLOAD_DIR / nama_file
+            path_lokal = UPLOAD_DIR / nama_file
 
             with st.container(border=True):
                 kiri, kanan = st.columns([1, 2])
+
                 with kiri:
                     try:
                         gambar_bytes = ambil_gambar_mongodb(mongo_id)
                         if gambar_bytes:
                             st.image(gambar_bytes, use_container_width=True)
-                        elif path.is_file():
-                            # Dukungan untuk karya lama yang masih tersimpan lokal.
-                            st.image(str(path), use_container_width=True)
+                        elif path_lokal.is_file():
+                            st.image(str(path_lokal), use_container_width=True)
                         else:
-                            st.warning("File gambar tidak ditemukan.")
-                    except (PyMongoError, KeyError, Exception) as err:
-                        if path.is_file():
-                            st.image(str(path), use_container_width=True)
+                            st.warning("Gambar tidak ditemukan di MongoDB maupun folder lokal.")
+                    except (PyMongoError, RuntimeError, ValueError, KeyError) as err:
+                        if path_lokal.is_file():
+                            st.image(str(path_lokal), use_container_width=True)
+                            st.caption("Menampilkan salinan lokal karena MongoDB tidak terhubung.")
                         else:
                             st.error(f"Gambar gagal dimuat dari MongoDB: {err}")
-                with kanan:
-                        st.subheader(nama)
-                        st.write(f"**Kelas:** {kelas}")
-                        st.write(f"**Rubrik:** {judul}")
-                        st.caption(f"Waktu unggah: {waktu}")
-                        if nilai is not None:
-                            st.write(f"**Nilai guru:** {nilai}/100")
-                        if feedback:
-                            st.write(f"**Umpan balik:** {feedback}")
 
-# =====================================================
-# A. DAFTARKAN SISWA
-# =====================================================
+                with kanan:
+                    st.subheader(nama)
+                    st.write(f"**Kelas:** {kelas}")
+                    st.write(f"**Rubrik:** {judul}")
+                    st.caption(f"Waktu unggah: {waktu}")
+                    if nilai is not None:
+                        st.write(f"**Nilai guru:** {nilai}/100")
+                    if feedback:
+                        st.write(f"**Umpan balik:** {feedback}")
+
+
+# =========================================================
+# 6. A. DAFTARKAN SISWA
+# =========================================================
 elif menu == "A. Daftarkan Siswa":
     st.header("👩‍🎓 Daftarkan Siswa")
 
@@ -259,6 +320,7 @@ elif menu == "A. Daftarkan Siswa":
                         (nama.strip(), nisn.strip(), kelas.strip()),
                     )
                     st.success("Data siswa berhasil disimpan.")
+                    st.rerun()
                 except sqlite3.IntegrityError:
                     st.error("NISN sudah terdaftar.")
 
@@ -266,6 +328,7 @@ elif menu == "A. Daftarkan Siswa":
     siswa = baca_data(
         "SELECT id, nama, nisn, kelas FROM siswa ORDER BY nama"
     )
+
     if siswa:
         st.dataframe(
             [
@@ -278,9 +341,10 @@ elif menu == "A. Daftarkan Siswa":
     else:
         st.info("Belum ada siswa yang didaftarkan.")
 
-# =====================================================
-# B. DAFTARKAN RUBRIK
-# =====================================================
+
+# =========================================================
+# 7. B. DAFTARKAN RUBRIK
+# =========================================================
 elif menu == "B. Daftarkan Rubrik":
     st.header("📋 Daftarkan Rubrik")
 
@@ -299,6 +363,7 @@ elif menu == "B. Daftarkan Rubrik":
                         (kode.strip().upper(), judul.strip()),
                     )
                     st.success("Rubrik berhasil disimpan.")
+                    st.rerun()
                 except sqlite3.IntegrityError:
                     st.error("Kode rubrik sudah digunakan.")
 
@@ -306,6 +371,7 @@ elif menu == "B. Daftarkan Rubrik":
     rubrik = baca_data(
         "SELECT id, kode, judul FROM rubrik ORDER BY kode"
     )
+
     if rubrik:
         st.dataframe(
             [
@@ -318,9 +384,10 @@ elif menu == "B. Daftarkan Rubrik":
     else:
         st.info("Belum ada rubrik.")
 
-# =====================================================
-# C. UNGGAH GAMBAR HASIL
-# =====================================================
+
+# =========================================================
+# 8. C. UNGGAH GAMBAR HASIL
+# =========================================================
 elif menu == "C. Unggah Gambar Hasil":
     st.header("📷 Unggah Gambar Hasil Karya")
     st.write("Pilih gambar dari laptop atau gunakan foto dari HP.")
@@ -347,54 +414,58 @@ elif menu == "C. Unggah Gambar Hasil":
         file_gambar = st.file_uploader(
             "Pilih gambar",
             type=["jpg", "jpeg", "png", "webp"],
-            help="Format JPG, JPEG, PNG, atau WEBP. Maksimal 10 MB. Gambar disimpan di MongoDB Atlas.",
+            help="Format JPG, JPEG, PNG, atau WEBP. Maksimal 10 MB. Disimpan di MongoDB Atlas.",
         )
 
-        if file_gambar:
-            if file_gambar.size > 10 * 1024 * 1024:
+        if file_gambar is not None:
+            if file_gambar.size > BATAS_GAMBAR:
                 st.error("Ukuran gambar maksimal 10 MB.")
             else:
                 try:
-                    gambar = Image.open(file_gambar)
-                    gambar.verify()
-                    file_gambar.seek(0)
+                    gambar_bytes = file_gambar.getvalue()
+                    with Image.open(file_gambar) as img:
+                        img.verify()
 
                     st.image(
-                        file_gambar,
+                        gambar_bytes,
                         caption="Pratinjau gambar",
                         use_container_width=True,
                     )
 
                     if st.button("Simpan dan Publikasikan Gambar", type="primary"):
-                        # Gambar disimpan sebagai Base64 di MongoDB Atlas.
-                        gambar_bytes = file_gambar.getvalue()
-                        gambar_base64 = base64.b64encode(gambar_bytes).decode("utf-8")
                         waktu = datetime.now().astimezone().strftime(
                             "%d-%m-%Y %H:%M:%S %Z"
                         )
 
+                        dokumen_gambar = {
+                            "nama_file": Path(file_gambar.name).name,
+                            "content_type": file_gambar.type or "image/jpeg",
+                            "gambar_base64": base64.b64encode(gambar_bytes).decode("ascii"),
+                            "siswa_id": pilihan_siswa[0],
+                            "nama_siswa": pilihan_siswa[1],
+                            "kelas": pilihan_siswa[2],
+                            "rubrik_id": pilihan_rubrik[0],
+                            "kode_rubrik": pilihan_rubrik[1],
+                            "judul_rubrik": pilihan_rubrik[2],
+                            "waktu_upload": waktu,
+                            "dibuat_pada": datetime.now().astimezone(),
+                        }
+
+                        hasil_mongo = None
                         try:
-                            dokumen_gambar = {
-                                "nama_file": Path(file_gambar.name).name,
-                                "content_type": file_gambar.type or "image/jpeg",
-                                "gambar_base64": gambar_base64,
-                                "siswa_id": pilihan_siswa[0],
-                                "nama_siswa": pilihan_siswa[1],
-                                "kelas": pilihan_siswa[2],
-                                "rubrik_id": pilihan_rubrik[0],
-                                "kode_rubrik": pilihan_rubrik[1],
-                                "judul_rubrik": pilihan_rubrik[2],
-                                "waktu_upload": waktu,
-                                "dibuat_pada": datetime.now().astimezone(),
-                            }
-                            hasil_mongo = koleksi_gambar().insert_one(dokumen_gambar)
+                            # Koneksi dan simpan gambar ke MongoDB.
+                            koleksi = koleksi_gambar()
+                            hasil_mongo = koleksi.insert_one(dokumen_gambar)
                             mongo_id = str(hasil_mongo.inserted_id)
 
+                            # Simpan metadata dan relasi karya di SQLite.
                             try:
                                 jalankan(
-                                    """INSERT INTO karya
+                                    """
+                                    INSERT INTO karya
                                     (siswa_id, rubrik_id, nama_file, waktu_upload, mongo_id)
-                                    VALUES (?, ?, ?, ?, ?)""",
+                                    VALUES (?, ?, ?, ?, ?)
+                                    """,
                                     (
                                         pilihan_siswa[0],
                                         pilihan_rubrik[0],
@@ -404,31 +475,37 @@ elif menu == "C. Unggah Gambar Hasil":
                                     ),
                                 )
                             except Exception:
-                                koleksi_gambar().delete_one({"_id": hasil_mongo.inserted_id})
+                                # Batalkan dokumen MongoDB jika SQLite gagal.
+                                koleksi.delete_one({"_id": hasil_mongo.inserted_id})
                                 raise
 
                             st.success(
-                                "Gambar berhasil disimpan di MongoDB dan tampil di halaman Beranda."
+                                "Gambar berhasil disimpan di MongoDB dan tercatat di Portal Karya Siswa."
                             )
                             st.rerun()
+
                         except PyMongoError as err:
                             st.error(
-                                "Gagal menyimpan gambar ke MongoDB. Periksa koneksi "
-                                f"Atlas dan pengaturan secrets.toml. Detail: {err}"
+                                "Koneksi atau penyimpanan MongoDB gagal. "
+                                "Periksa koneksi internet, Network Access Atlas, "
+                                "URI, serta TLS. Detail teknis:"
                             )
+                            st.code(str(err))
                         except Exception as err:
                             st.error(f"Gagal menyimpan data karya: {err}")
-                except Exception:
+
+                except (UnidentifiedImageError, OSError, ValueError):
                     st.error("File tidak dapat dibaca sebagai gambar yang valid.")
 
     st.caption(
-        "Gambar disimpan di MongoDB Atlas dalam bentuk Base64. Data karya dan penilaian "
-        "lainnya tetap tersimpan di database SQLite lokal aplikasi."
+        "Gambar disimpan di MongoDB Atlas dalam bentuk Base64. Data siswa, "
+        "rubrik, metadata karya, dan penilaian tetap tersimpan di SQLite lokal."
     )
 
-# =====================================================
-# LOGIN GURU
-# =====================================================
+
+# =========================================================
+# 9. LOGIN GURU
+# =========================================================
 elif menu == "Login Guru":
     st.header("🔐 Login Guru")
 
@@ -442,9 +519,7 @@ elif menu == "Login Guru":
 
             if masuk:
                 if (
-                    secrets.compare_digest(
-                        email.strip().lower(), GURU_EMAIL
-                    )
+                    secrets.compare_digest(email.strip().lower(), GURU_EMAIL)
                     and secrets.compare_digest(password, GURU_PASSWORD)
                 ):
                     st.session_state["guru_login"] = True
@@ -455,10 +530,14 @@ elif menu == "Login Guru":
 
         st.caption(f"Email awal demo: {GURU_EMAIL}")
         st.caption("Password awal demo: 1234")
+        st.warning(
+            "Akun demo hanya untuk uji coba. Ganti kredensial sebelum aplikasi dipublikasikan."
+        )
 
-# =====================================================
-# D. PENILAIAN DAN UMPAN BALIK GURU
-# =====================================================
+
+# =========================================================
+# 10. D. PENILAIAN DAN UMPAN BALIK GURU
+# =========================================================
 elif menu == "D. Penilaian dan Umpan Balik Guru":
     st.header("📝 Penilaian dan Umpan Balik Guru")
 
@@ -466,42 +545,54 @@ elif menu == "D. Penilaian dan Umpan Balik Guru":
         st.warning("Silakan login sebagai guru untuk memberikan penilaian.")
         st.info("Buka menu Login Guru pada sidebar.")
     else:
-        karya = baca_data("""
+        daftar_karya = baca_data("""
             SELECT k.id, s.nama, s.kelas, r.kode, r.judul,
-                   k.nama_file, k.waktu_upload, k.nilai, k.umpan_balik, k.mongo_id
+                   k.nama_file, k.waktu_upload, k.nilai,
+                   k.umpan_balik, k.mongo_id
             FROM karya k
             JOIN siswa s ON s.id = k.siswa_id
             JOIN rubrik r ON r.id = k.rubrik_id
             ORDER BY k.id DESC
         """)
 
-        if not karya:
+        if not daftar_karya:
             st.info("Belum ada gambar yang dapat dinilai.")
         else:
             pilihan = st.selectbox(
                 "Pilih karya siswa",
-                karya,
+                daftar_karya,
                 format_func=lambda x: (
                     f"{x[1]} ({x[2]}) — {x[4]} — unggah {x[6]}"
                 ),
             )
 
             id_karya = pilihan[0]
-            path = UPLOAD_DIR / pilihan[5]
+            path_lokal = UPLOAD_DIR / pilihan[5]
+
             try:
                 gambar_bytes = ambil_gambar_mongodb(pilihan[9])
                 if gambar_bytes:
-                    st.image(gambar_bytes, caption=f"Karya: {pilihan[1]}",
-                             use_container_width=True)
-                elif path.is_file():
-                    st.image(str(path), caption=f"Karya: {pilihan[1]}",
-                             use_container_width=True)
+                    st.image(
+                        gambar_bytes,
+                        caption=f"Karya: {pilihan[1]}",
+                        use_container_width=True,
+                    )
+                elif path_lokal.is_file():
+                    st.image(
+                        str(path_lokal),
+                        caption=f"Karya: {pilihan[1]}",
+                        use_container_width=True,
+                    )
                 else:
                     st.warning("Gambar karya tidak ditemukan.")
-            except Exception as err:
-                if path.is_file():
-                    st.image(str(path), caption=f"Karya: {pilihan[1]}",
-                             use_container_width=True)
+            except (PyMongoError, RuntimeError, ValueError, KeyError) as err:
+                if path_lokal.is_file():
+                    st.image(
+                        str(path_lokal),
+                        caption=f"Karya: {pilihan[1]}",
+                        use_container_width=True,
+                    )
+                    st.caption("Menampilkan salinan lokal karena MongoDB tidak terhubung.")
                 else:
                     st.error(f"Gagal mengambil gambar dari MongoDB: {err}")
 
@@ -534,10 +625,12 @@ elif menu == "D. Penilaian dan Umpan Balik Guru":
                         "%d-%m-%Y %H:%M:%S %Z"
                     )
                     jalankan(
-                        """UPDATE karya
+                        """
+                        UPDATE karya
                         SET nilai = ?, umpan_balik = ?,
                             dinilai_oleh = ?, waktu_penilaian = ?
-                        WHERE id = ?""",
+                        WHERE id = ?
+                        """,
                         (
                             int(nilai),
                             feedback.strip(),
@@ -558,6 +651,7 @@ elif menu == "D. Penilaian dan Umpan Balik Guru":
                 JOIN rubrik r ON r.id = k.rubrik_id
                 ORDER BY k.id DESC
             """)
+
             st.dataframe(
                 [
                     {
@@ -574,5 +668,9 @@ elif menu == "D. Penilaian dan Umpan Balik Guru":
                 hide_index=True,
             )
 
+
+# =========================================================
+# 11. FOOTER
+# =========================================================
 st.sidebar.divider()
-st.sidebar.caption("Portal Karya Siswa • Versi demo")
+st.sidebar.caption("Portal Karya Siswa • Versi pengembangan")
