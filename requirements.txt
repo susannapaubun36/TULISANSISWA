@@ -1,0 +1,6 @@
+streamlit
+pandas
+Pillow
+pymongo
+dnspython
+certifi
